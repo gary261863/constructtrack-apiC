@@ -1,0 +1,357 @@
+// ============================================================
+// ConstructTrack API - Prisma Schema
+// Industrial Resource Management System
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  WAREHOUSE_MANAGER
+  OPERATOR
+  VIEWER
+}
+
+enum MeasurementUnit {
+  // Weight
+  KILOGRAM
+  TON
+  POUND
+  // Volume
+  LITER
+  CUBIC_METER
+  GALLON
+  // Count
+  UNIT
+  BOX
+  PALLET
+  // Length
+  METER
+  FOOT
+}
+
+enum MeasurementType {
+  WEIGHT
+  VOLUME
+  COUNT
+  LENGTH
+}
+
+enum MovementType {
+  ENTRY      // Stock entry (purchase, transfer in)
+  EXIT       // Stock exit (consumption, transfer out)
+  ADJUSTMENT // Manual stock correction
+  TRANSFER   // Transfer between warehouses
+  RETURN     // Return of materials
+}
+
+enum MovementStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum AlertType {
+  LOW_STOCK
+  OUT_OF_STOCK
+  EXPIRING_SOON
+  OVERSTOCK
+}
+
+enum AlertStatus {
+  ACTIVE
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum ProjectStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  CANCELLED
+}
+
+// ============================================================
+// USERS & AUTH
+// ============================================================
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  password     String
+  firstName    String
+  lastName     String
+  role         Role     @default(OPERATOR)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  movements    StockMovement[]
+  approvedMovements StockMovement[] @relation("ApprovedBy")
+  acknowledgedAlerts Alert[]
+
+  @@map("users")
+}
+
+// ============================================================
+// ORGANIZATION STRUCTURE
+// ============================================================
+
+model Warehouse {
+  id          String   @id @default(uuid())
+  name        String
+  code        String   @unique
+  location    String?
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  inventory   Inventory[]
+  movements   StockMovement[]
+
+  @@map("warehouses")
+}
+
+model Project {
+  id          String        @id @default(uuid())
+  name        String
+  code        String        @unique
+  description String?
+  status      ProjectStatus @default(ACTIVE)
+  startDate   DateTime?
+  endDate     DateTime?
+  budget      Decimal?      @db.Decimal(15, 2)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  // Relations
+  costCenters CostCenter[]
+  movements   StockMovement[]
+
+  @@map("projects")
+}
+
+model CostCenter {
+  id          String   @id @default(uuid())
+  name        String
+  code        String   @unique
+  description String?
+  projectId   String
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  project     Project         @relation(fields: [projectId], references: [id])
+  movements   StockMovement[]
+
+  @@map("cost_centers")
+}
+
+// ============================================================
+// MATERIALS CATALOG
+// ============================================================
+
+model MaterialCategory {
+  id          String     @id @default(uuid())
+  name        String     @unique
+  description String?
+  color       String?    // Hex color for UI
+  icon        String?    // Icon name
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  // Relations
+  materials   Material[]
+
+  @@map("material_categories")
+}
+
+model Material {
+  id              String          @id @default(uuid())
+  name            String
+  code            String          @unique
+  description     String?
+  categoryId      String
+  
+  // Dynamic measurement - KEY FEATURE
+  measurementType MeasurementType
+  defaultUnit     MeasurementUnit
+  
+  // Physical attributes (optional, based on measurementType)
+  unitWeight      Decimal?        @db.Decimal(10, 4) // kg per unit (for COUNT type)
+  unitVolume      Decimal?        @db.Decimal(10, 4) // m3 per unit (for COUNT type)
+  
+  // Custom attributes (flexible JSON for extra fields)
+  attributes      Json?           // e.g. { "grade": "A36", "diameter": "12mm", "brand": "ACERO SA" }
+  
+  // Pricing
+  unitCost        Decimal?        @db.Decimal(15, 4)
+  
+  isActive        Boolean         @default(true)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  // Relations
+  category        MaterialCategory @relation(fields: [categoryId], references: [id])
+  inventory       Inventory[]
+  movements       StockMovement[]
+  alertRules      AlertRule[]
+
+  @@map("materials")
+}
+
+// ============================================================
+// INVENTORY (Stock per Warehouse)
+// ============================================================
+
+model Inventory {
+  id              String    @id @default(uuid())
+  materialId      String
+  warehouseId     String
+  
+  // Stock levels
+  currentStock    Decimal   @db.Decimal(15, 4) @default(0)
+  reservedStock   Decimal   @db.Decimal(15, 4) @default(0) // reserved but not yet consumed
+  availableStock  Decimal   @db.Decimal(15, 4) @default(0) // currentStock - reservedStock
+  
+  // Alert thresholds (override global AlertRule)
+  minimumStock    Decimal?  @db.Decimal(15, 4)
+  maximumStock    Decimal?  @db.Decimal(15, 4)
+  reorderPoint    Decimal?  @db.Decimal(15, 4)
+  
+  lastMovementAt  DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Relations
+  material        Material  @relation(fields: [materialId], references: [id])
+  warehouse       Warehouse @relation(fields: [warehouseId], references: [id])
+  alerts          Alert[]
+
+  @@unique([materialId, warehouseId])
+  @@map("inventory")
+}
+
+// ============================================================
+// STOCK MOVEMENTS (Traceability - KEY FEATURE)
+// ============================================================
+
+model StockMovement {
+  id              String          @id @default(uuid())
+  
+  // What moved
+  materialId      String
+  
+  // Where
+  warehouseId     String          // Source warehouse
+  destinationWarehouseId String?  // Target warehouse (for TRANSFER type)
+  
+  // Why / Who
+  type            MovementType
+  status          MovementStatus  @default(PENDING)
+  quantity        Decimal         @db.Decimal(15, 4)
+  unit            MeasurementUnit
+  
+  // Traceability - KEY FEATURE
+  requestedById   String          // User who requested
+  approvedById    String?         // User who approved
+  projectId       String?         // Associated project
+  costCenterId    String?         // Cost center assignment
+  
+  // Document reference
+  referenceDoc    String?         // Invoice #, order #, etc.
+  notes           String?
+  
+  // Pricing snapshot
+  unitCost        Decimal?        @db.Decimal(15, 4)
+  totalCost       Decimal?        @db.Decimal(15, 4)
+  
+  // Stock snapshot at time of movement (for audit)
+  stockBefore     Decimal?        @db.Decimal(15, 4)
+  stockAfter      Decimal?        @db.Decimal(15, 4)
+  
+  movementDate    DateTime        @default(now())
+  approvedAt      DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  // Relations
+  material        Material        @relation(fields: [materialId], references: [id])
+  warehouse       Warehouse       @relation(fields: [warehouseId], references: [id])
+  requestedBy     User            @relation(fields: [requestedById], references: [id])
+  approvedBy      User?           @relation("ApprovedBy", fields: [approvedById], references: [id])
+  project         Project?        @relation(fields: [projectId], references: [id])
+  costCenter      CostCenter?     @relation(fields: [costCenterId], references: [id])
+
+  @@index([materialId])
+  @@index([warehouseId])
+  @@index([requestedById])
+  @@index([movementDate])
+  @@index([type])
+  @@index([status])
+  @@map("stock_movements")
+}
+
+// ============================================================
+// ALERTS SYSTEM
+// ============================================================
+
+model AlertRule {
+  id              String    @id @default(uuid())
+  materialId      String?   // null = applies to all materials
+  alertType       AlertType
+  threshold       Decimal   @db.Decimal(15, 4) // stock level that triggers alert
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Relations
+  material        Material? @relation(fields: [materialId], references: [id])
+
+  @@map("alert_rules")
+}
+
+model Alert {
+  id              String      @id @default(uuid())
+  inventoryId     String
+  alertType       AlertType
+  status          AlertStatus @default(ACTIVE)
+  
+  // Context
+  message         String
+  currentStock    Decimal     @db.Decimal(15, 4)
+  thresholdValue  Decimal     @db.Decimal(15, 4)
+  
+  // Acknowledgement
+  acknowledgedById String?
+  acknowledgedAt  DateTime?
+  resolvedAt      DateTime?
+  
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  // Relations
+  inventory       Inventory   @relation(fields: [inventoryId], references: [id])
+  acknowledgedBy  User?       @relation(fields: [acknowledgedById], references: [id])
+
+  @@index([status])
+  @@index([alertType])
+  @@map("alerts")
+}
